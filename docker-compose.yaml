@@ -1,0 +1,27 @@
+﻿services:
+  user-service:
+    build:
+      context: ./user-service
+    expose:
+      - "5001"
+    restart: unless-stopped
+
+  order-service:
+    build:
+      context: ./order-service
+    expose:
+      - "5002"
+    restart: unless-stopped
+
+  api-gateway:
+    build:
+      context: ./api-gateway
+    ports:
+      - "5000:5000"
+    environment:
+      USER_SERVICE_URL: http://user-service:5001
+      ORDER_SERVICE_URL: http://order-service:5002
+    depends_on:
+      - user-service
+      - order-service
+    restart: unless-stopped
