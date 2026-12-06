@@ -1,0 +1,165 @@
+
+name: Microservices CD
+
+on:
+  push:
+    branches:
+      - develop
+    paths:
+      - "user-service/**"
+      - "order-service/**"
+      - "api-gateway/**"
+      - ".github/workflows/microservices-cd.yml"
+
+  workflow_dispatch:
+    inputs:
+      bump_type:
+        description: "Version increment type"
+        required: true
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+        default: patch
+
+permissions:
+  contents: write
+
+# Tránh hai lần CD cùng tạo một version.
+concurrency:
+  group: microservices-cd-develop
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Test All Microservices
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r user-service/requirements-dev.txt
+          pip install -r order-service/requirements-dev.txt
+          pip install -r api-gateway/requirements-dev.txt
+
+      - name: Test User Service
+        run: |
+          python -m pytest user-service/tests/ -v
+
+      - name: Test Order Service
+        run: |
+          python -m pytest order-service/tests/ -v --override-ini="pythonpath=order-service"
+
+      - name: Test API Gateway
+        run: |
+          python -m pytest api-gateway/tests/ -v --override-ini="pythonpath=api-gateway"
+
+  build-and-push:
+    name: Build and Push Docker Images
+    runs-on: ubuntu-latest
+    needs: test
+
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Calculate next version
+        id: version
+        env:
+          BUMP_TYPE: ${{ github.event.inputs.bump_type || 'patch' }}
+        run: |
+          git fetch --tags --force
+
+          LATEST_TAG=$(git tag --list 'v[0-9]*' --sort=-version:refname | head -n 1)
+
+          if [ -z "$LATEST_TAG" ]; then
+            VERSION="v1.0.0"
+          else
+            VERSION_NUMBER="${LATEST_TAG#v}"
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$VERSION_NUMBER"
+
+            case "$BUMP_TYPE" in
+              major)
+                MAJOR=$((MAJOR + 1))
+                MINOR=0
+                PATCH=0
+                ;;
+              minor)
+                MINOR=$((MINOR + 1))
+                PATCH=0
+                ;;
+              patch)
+                PATCH=$((PATCH + 1))
+                ;;
+              *)
+                echo "Invalid bump type: $BUMP_TYPE"
+                exit 1
+                ;;
+            esac
+
+            VERSION="v${MAJOR}.${MINOR}.${PATCH}"
+          fi
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Next release version: $VERSION"
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and Push User Service
+        uses: docker/build-push-action@v6
+        with:
+          context: ./user-service
+          push: true
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/ecommerce-microservices:user-service-${{ steps.version.outputs.version }}
+            ${{ secrets.DOCKERHUB_USERNAME }}/ecommerce-microservices:user-service-${{ github.sha }}
+
+      - name: Build and Push Order Service
+        uses: docker/build-push-action@v6
+        with:
+          context: ./order-service
+          push: true
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/ecommerce-microservices:order-service-${{ steps.version.outputs.version }}
+            ${{ secrets.DOCKERHUB_USERNAME }}/ecommerce-microservices:order-service-${{ github.sha }}
+
+      - name: Build and Push API Gateway
+        uses: docker/build-push-action@v6
+        with:
+          context: ./api-gateway
+          push: true
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/ecommerce-microservices:api-gateway-${{ steps.version.outputs.version }}
+            ${{ secrets.DOCKERHUB_USERNAME }}/ecommerce-microservices:api-gateway-${{ github.sha }}
+
+      - name: Create and Push Git Version Tag
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git tag "$VERSION"
+          git push origin "$VERSION"
