@@ -1,0 +1,333 @@
+
+name: Microservices CD
+
+on:
+  push:
+    branches:
+      - develop
+    paths:
+      - "user-service/**"
+      - "order-service/**"
+      - "api-gateway/**"
+      - ".github/workflows/microservices-cd.yml"
+
+  workflow_dispatch:
+    inputs:
+      app_version:
+        description: "Docker image version to deploy to STAGING"
+        required: true
+        type: string
+        default: "v1.0.2"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: microservices-cd-develop
+  cancel-in-progress: false
+
+jobs:
+
+  # ==========================================
+  # JOB 1: RUN ALL UNIT TESTS
+  # ==========================================
+  test:
+    name: Run Microservices Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install User Service dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r user-service/requirements-dev.txt
+
+      - name: Run User Service tests
+        run: |
+          python -m pytest user-service/tests/ -v
+
+      - name: Install Order Service dependencies
+        run: |
+          pip install -r order-service/requirements-dev.txt
+
+      - name: Run Order Service tests
+        run: |
+          python -m pytest order-service/tests/ -v \
+            --override-ini="pythonpath=order-service"
+
+      - name: Install API Gateway dependencies
+        run: |
+          pip install -r api-gateway/requirements-dev.txt
+
+      - name: Run API Gateway tests
+        run: |
+          python -m pytest api-gateway/tests/ -v \
+            --override-ini="pythonpath=api-gateway"
+
+
+  # ==========================================
+  # JOB 2: BUILD AND PUSH DOCKER IMAGES
+  # Only runs on push to develop
+  # ==========================================
+  build-and-push:
+    name: Build and Push Docker Images
+    runs-on: ubuntu-latest
+
+    needs: test
+
+    if: github.event_name == 'push'
+
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Determine application version
+        id: version
+        env:
+          BUMP_TYPE: patch
+        run: |
+          git fetch --tags
+
+          LATEST_TAG=$(git tag -l 'v[0-9]*' --sort=-v:refname | head -n 1)
+
+          if [ -z "$LATEST_TAG" ]; then
+            VERSION="1.0.0"
+          else
+            VERSION=${LATEST_TAG#v}
+
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$VERSION"
+
+            case "$BUMP_TYPE" in
+              major)
+                MAJOR=$((MAJOR + 1))
+                MINOR=0
+                PATCH=0
+                ;;
+              minor)
+                MINOR=$((MINOR + 1))
+                PATCH=0
+                ;;
+              patch)
+                PATCH=$((PATCH + 1))
+                ;;
+              *)
+                echo "Invalid bump type: $BUMP_TYPE"
+                exit 1
+                ;;
+            esac
+
+            VERSION="${MAJOR}.${MINOR}.${PATCH}"
+          fi
+
+          echo "version=v${VERSION}" >> "$GITHUB_OUTPUT"
+
+          echo "Application version: v${VERSION}"
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # USER SERVICE
+      - name: Build and push User Service
+        uses: docker/build-push-action@v7
+        with:
+          context: ./user-service
+          push: true
+          tags: |
+            tungthanh79/ecommerce-microservices:user-service-${{ steps.version.outputs.version }}
+            tungthanh79/ecommerce-microservices:user-service-${{ github.sha }}
+
+      # ORDER SERVICE
+      - name: Build and push Order Service
+        uses: docker/build-push-action@v7
+        with:
+          context: ./order-service
+          push: true
+          tags: |
+            tungthanh79/ecommerce-microservices:order-service-${{ steps.version.outputs.version }}
+            tungthanh79/ecommerce-microservices:order-service-${{ github.sha }}
+
+      # API GATEWAY
+      - name: Build and push API Gateway
+        uses: docker/build-push-action@v7
+        with:
+          context: ./api-gateway
+          push: true
+          tags: |
+            tungthanh79/ecommerce-microservices:api-gateway-${{ steps.version.outputs.version }}
+            tungthanh79/ecommerce-microservices:api-gateway-${{ github.sha }}
+
+      - name: Create and push Git tag
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git tag "$VERSION"
+          git push origin "$VERSION"
+
+
+  # ==========================================
+  # JOB 3: DEPLOY TO DEV
+  # Only runs after automatic build
+  # ==========================================
+  deploy-dev:
+    name: Deploy to DEV
+    runs-on: [self-hosted, Linux, X64, dev]
+
+    needs: build-and-push
+
+    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+
+    env:
+      APP_VERSION: ${{ needs.build-and-push.outputs.version }}
+
+    steps:
+      - name: Deploy to DEV
+        run: |
+          set -e
+
+          cd /home/tung/ecommerce-dev
+
+          echo "================================"
+          echo "Deploying DEV version: ${APP_VERSION}"
+          echo "================================"
+
+          docker compose -f docker-compose.dev.yaml config
+          docker compose -f docker-compose.dev.yaml pull
+          docker compose -f docker-compose.dev.yaml up -d
+          docker compose -f docker-compose.dev.yaml ps
+
+      - name: Verify DEV deployment
+        run: |
+          set -e
+
+          echo "Checking DEV API Gateway health..."
+
+          for i in {1..10}; do
+            if curl -fsS http://localhost:5000/health; then
+              echo "DEV deployment successful!"
+              exit 0
+            fi
+
+            echo "Waiting for API Gateway..."
+            sleep 5
+          done
+
+          echo "DEV deployment failed: health check timeout"
+          exit 1
+
+
+  # ==========================================
+  # JOB 4: VALIDATE STAGING IMAGE VERSION
+  # Only runs on manual workflow_dispatch
+  # ==========================================
+  validate-staging-version:
+    name: Validate STAGING Image Version
+    runs-on: ubuntu-latest
+
+    needs: test
+
+    if: github.event_name == 'workflow_dispatch'
+
+    steps:
+      - name: Validate version format
+        env:
+          APP_VERSION: ${{ inputs.app_version }}
+        run: |
+          set -e
+
+          if [[ ! "$APP_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid version format: $APP_VERSION"
+            echo "Expected format: v1.0.2"
+            exit 1
+          fi
+
+          echo "Version format is valid: $APP_VERSION"
+
+      - name: Check Docker Hub images
+        env:
+          APP_VERSION: ${{ inputs.app_version }}
+        run: |
+          set -e
+
+          REPOSITORY="tungthanh79/ecommerce-microservices"
+
+          for SERVICE in user-service order-service api-gateway; do
+            IMAGE="${REPOSITORY}:${SERVICE}-${APP_VERSION}"
+
+            echo "Checking image: ${IMAGE}"
+
+            docker manifest inspect "$IMAGE" > /dev/null
+          done
+
+          echo "All STAGING images exist on Docker Hub."
+
+
+  # ==========================================
+  # JOB 5: DEPLOY TO STAGING
+  # Manual deployment using STAGING runner
+  # ==========================================
+  deploy-staging:
+    name: Deploy to STAGING
+    runs-on: [self-hosted, Linux, X64, staging]
+
+    needs: validate-staging-version
+
+    if: github.event_name == 'workflow_dispatch'
+
+    env:
+      APP_VERSION: ${{ inputs.app_version }}
+
+    steps:
+      - name: Deploy to STAGING
+        run: |
+          set -e
+
+          cd /home/tung/ecommerce-staging
+
+          echo "================================"
+          echo "Deploying STAGING version: ${APP_VERSION}"
+          echo "================================"
+
+          docker compose -f docker-compose.staging.yaml config
+          docker compose -f docker-compose.staging.yaml pull
+          docker compose -f docker-compose.staging.yaml up -d
+          docker compose -f docker-compose.staging.yaml ps
+
+      - name: Verify STAGING deployment
+        run: |
+          set -e
+
+          echo "Checking STAGING API Gateway health..."
+
+          for i in {1..10}; do
+            if curl -fsS http://localhost:5000/health; then
+              echo "STAGING deployment successful!"
+              exit 0
+            fi
+
+            echo "Waiting for API Gateway..."
+            sleep 5
+          done
+
+          echo "STAGING deployment failed: health check timeout"
+          exit 1
