@@ -424,6 +424,7 @@ jobs:
   # JOB 8: DEPLOY TO PRODUCTION
   # Requires GitHub Environment approval
   # ==========================================
+
   deploy-production:
     name: Deploy to PRODUCTION
 
@@ -440,36 +441,99 @@ jobs:
       APP_VERSION: ${{ inputs.app_version }}
 
     steps:
-      - name: Deploy to PRODUCTION
+      - name: Deploy PRODUCTION with Automatic Rollback
+        shell: bash
         run: |
-          set -e
+          set -Eeuo pipefail
 
           cd /home/tung/ecommerce-production
 
-          echo "================================"
-          echo "Deploying PRODUCTION version: ${APP_VERSION}"
-          echo "================================"
+          COMPOSE_FILE="docker-compose.production.yaml"
+          VERSION_FILE=".deployed-version"
 
-          docker compose -f docker-compose.production.yaml config
-          docker compose -f docker-compose.production.yaml pull
-          docker compose -f docker-compose.production.yaml up -d
-          docker compose -f docker-compose.production.yaml ps
+          # 1. Read the last successful version
+          if [[ ! -f "$VERSION_FILE" ]]; then
+            echo "ERROR: Deployment version file not found."
+            exit 1
+          fi
 
-      - name: Verify PRODUCTION deployment
-        run: |
-          set -e
+          OLD_VERSION="$(tr -d '\r\n' < "$VERSION_FILE")"
+          NEW_VERSION="$APP_VERSION"
 
-          echo "Checking PRODUCTION API Gateway health..."
+          # 2. Validate versions
+          if [[ ! "$OLD_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: Invalid previous version: $OLD_VERSION"
+            exit 1
+          fi
 
-          for i in {1..10}; do
-            if curl -fsS http://localhost:5000/health; then
-              echo "PRODUCTION deployment successful!"
-              exit 0
+          if [[ ! "$NEW_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: Invalid new version: $NEW_VERSION"
+            exit 1
+          fi
+
+          echo "Previous version: $OLD_VERSION"
+          echo "Target version: $NEW_VERSION"
+
+          # 3. Deploy and verify a specific version
+          deploy_version() {
+            local version="$1"
+
+            export APP_VERSION="$version"
+
+            echo "Deploying version: $version"
+
+            docker compose -f "$COMPOSE_FILE" config || return 1
+            docker compose -f "$COMPOSE_FILE" pull || return 1
+            docker compose -f "$COMPOSE_FILE" up -d || return 1
+            docker compose -f "$COMPOSE_FILE" ps || return 1
+
+            echo "Checking API Gateway health..."
+
+            for i in {1..10}; do
+              if curl -fsS http://localhost:5000/health; then
+                echo "Health check successful for $version"
+                return 0
+              fi
+
+              echo "Attempt $i/10 failed. Waiting..."
+              sleep 5
+            done
+
+            echo "Health check failed for $version"
+            return 1
+          }
+
+          # 4. Try deploying the new version
+          if deploy_version "$NEW_VERSION"; then
+
+            # Update version file only after successful deployment
+            printf '%s\n' "$NEW_VERSION" > "${VERSION_FILE}.tmp"
+            mv "${VERSION_FILE}.tmp" "$VERSION_FILE"
+
+            echo "PRODUCTION deployment successful: $NEW_VERSION"
+
+          else
+
+            echo "================================"
+            echo "DEPLOYMENT FAILED"
+            echo "Starting automatic rollback..."
+            echo "Rollback target: $OLD_VERSION"
+            echo "================================"
+
+            # 5. Roll back to the last successful version
+            if deploy_version "$OLD_VERSION"; then
+              echo "================================"
+              echo "ROLLBACK SUCCESSFUL"
+              echo "Restored version: $OLD_VERSION"
+              echo "================================"
+
+              exit 1
+            else
+              echo "================================"
+              echo "CRITICAL: ROLLBACK FAILED"
+              echo "Manual intervention is required!"
+              echo "================================"
+
+              exit 2
             fi
-
-            echo "Waiting for API Gateway..."
-            sleep 5
-          done
-
-          echo "PRODUCTION deployment failed: health check timeout"
-          exit 1
+          fi
