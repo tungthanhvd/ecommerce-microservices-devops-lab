@@ -13,17 +13,26 @@ on:
 
   workflow_dispatch:
     inputs:
+      deployment_target:
+        description: "Select deployment environment"
+        required: true
+        type: choice
+        options:
+          - staging
+          - production
+        default: staging
+
       app_version:
-        description: "Docker image version to deploy to STAGING"
+        description: "Docker image version to deploy"
         required: true
         type: string
-        default: "v1.0.2"
+        default: "v1.0.3"
 
 permissions:
   contents: write
 
 concurrency:
-  group: microservices-cd-develop
+  group: microservices-cd
   cancel-in-progress: false
 
 jobs:
@@ -98,6 +107,8 @@ jobs:
         env:
           BUMP_TYPE: patch
         run: |
+          set -e
+
           git fetch --tags
 
           LATEST_TAG=$(git tag -l 'v[0-9]*' --sort=-v:refname | head -n 1)
@@ -144,7 +155,6 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      # USER SERVICE
       - name: Build and push User Service
         uses: docker/build-push-action@v7
         with:
@@ -154,7 +164,6 @@ jobs:
             tungthanh79/ecommerce-microservices:user-service-${{ steps.version.outputs.version }}
             tungthanh79/ecommerce-microservices:user-service-${{ github.sha }}
 
-      # ORDER SERVICE
       - name: Build and push Order Service
         uses: docker/build-push-action@v7
         with:
@@ -164,7 +173,6 @@ jobs:
             tungthanh79/ecommerce-microservices:order-service-${{ steps.version.outputs.version }}
             tungthanh79/ecommerce-microservices:order-service-${{ github.sha }}
 
-      # API GATEWAY
       - name: Build and push API Gateway
         uses: docker/build-push-action@v7
         with:
@@ -178,6 +186,8 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
+          set -e
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
@@ -187,7 +197,7 @@ jobs:
 
   # ==========================================
   # JOB 3: DEPLOY TO DEV
-  # Only runs after automatic build
+  # Automatic deployment after build
   # ==========================================
   deploy-dev:
     name: Deploy to DEV
@@ -207,9 +217,7 @@ jobs:
 
           cd /home/tung/ecommerce-dev
 
-          echo "================================"
           echo "Deploying DEV version: ${APP_VERSION}"
-          echo "================================"
 
           docker compose -f docker-compose.dev.yaml config
           docker compose -f docker-compose.dev.yaml pull
@@ -237,16 +245,53 @@ jobs:
 
 
   # ==========================================
-  # JOB 4: VALIDATE STAGING IMAGE VERSION
-  # Only runs on manual workflow_dispatch
+  # JOB 4: VALIDATE MANUAL DEPLOYMENT TARGET
+  # STAGING must use develop
+  # PRODUCTION must use main
   # ==========================================
-  validate-staging-version:
-    name: Validate STAGING Image Version
+  validate-deployment-target:
+    name: Validate Deployment Target
     runs-on: ubuntu-latest
 
     needs: test
 
     if: github.event_name == 'workflow_dispatch'
+
+    steps:
+      - name: Validate selected branch and environment
+        env:
+          TARGET: ${{ inputs.deployment_target }}
+          BRANCH: ${{ github.ref }}
+        run: |
+          set -e
+
+          echo "Deployment target: ${TARGET}"
+          echo "Selected branch: ${BRANCH}"
+
+          if [[ "$TARGET" == "staging" && "$BRANCH" != "refs/heads/develop" ]]; then
+            echo "ERROR: STAGING deployment must use develop branch."
+            exit 1
+          fi
+
+          if [[ "$TARGET" == "production" && "$BRANCH" != "refs/heads/main" ]]; then
+            echo "ERROR: PRODUCTION deployment must use main branch."
+            exit 1
+          fi
+
+          echo "Deployment target and branch are valid."
+
+
+  # ==========================================
+  # JOB 5: VALIDATE STAGING IMAGE VERSION
+  # Only runs for manual STAGING deployment
+  # ==========================================
+  validate-staging-version:
+    name: Validate STAGING Image Version
+    runs-on: ubuntu-latest
+
+    needs: validate-deployment-target
+
+    if: github.event_name == 'workflow_dispatch' && inputs.deployment_target == 'staging'
 
     steps:
       - name: Validate version format
@@ -257,7 +302,6 @@ jobs:
 
           if [[ ! "$APP_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Invalid version format: $APP_VERSION"
-            echo "Expected format: v1.0.2"
             exit 1
           fi
 
@@ -283,8 +327,8 @@ jobs:
 
 
   # ==========================================
-  # JOB 5: DEPLOY TO STAGING
-  # Manual deployment using STAGING runner
+  # JOB 6: DEPLOY TO STAGING
+  # Manual trigger, automated deployment using STAGING runner
   # ==========================================
   deploy-staging:
     name: Deploy to STAGING
@@ -292,7 +336,7 @@ jobs:
 
     needs: validate-staging-version
 
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.deployment_target == 'staging'
 
     env:
       APP_VERSION: ${{ inputs.app_version }}
@@ -304,9 +348,7 @@ jobs:
 
           cd /home/tung/ecommerce-staging
 
-          echo "================================"
           echo "Deploying STAGING version: ${APP_VERSION}"
-          echo "================================"
 
           docker compose -f docker-compose.staging.yaml config
           docker compose -f docker-compose.staging.yaml pull
@@ -330,4 +372,104 @@ jobs:
           done
 
           echo "STAGING deployment failed: health check timeout"
+          exit 1
+
+
+  # ==========================================
+  # JOB 7: VALIDATE PRODUCTION IMAGE VERSION
+  # Only runs for manual PRODUCTION deployment
+  # ==========================================
+  validate-production-version:
+    name: Validate PRODUCTION Image Version
+    runs-on: ubuntu-latest
+
+    needs: validate-deployment-target
+
+    if: github.event_name == 'workflow_dispatch' && inputs.deployment_target == 'production'
+
+    steps:
+      - name: Validate version format
+        env:
+          APP_VERSION: ${{ inputs.app_version }}
+        run: |
+          set -e
+
+          if [[ ! "$APP_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid version format: $APP_VERSION"
+            exit 1
+          fi
+
+          echo "Version format is valid: $APP_VERSION"
+
+      - name: Check Docker Hub images
+        env:
+          APP_VERSION: ${{ inputs.app_version }}
+        run: |
+          set -e
+
+          REPOSITORY="tungthanh79/ecommerce-microservices"
+
+          for SERVICE in user-service order-service api-gateway; do
+            IMAGE="${REPOSITORY}:${SERVICE}-${APP_VERSION}"
+
+            echo "Checking image: ${IMAGE}"
+
+            docker manifest inspect "$IMAGE" > /dev/null
+          done
+
+          echo "All PRODUCTION images exist on Docker Hub."
+
+
+  # ==========================================
+  # JOB 8: DEPLOY TO PRODUCTION
+  # Requires GitHub Environment approval
+  # ==========================================
+  deploy-production:
+    name: Deploy to PRODUCTION
+
+    runs-on: [self-hosted, Linux, X64, production]
+
+    needs: validate-production-version
+
+    if: github.event_name == 'workflow_dispatch' && inputs.deployment_target == 'production'
+
+    environment:
+      name: production
+
+    env:
+      APP_VERSION: ${{ inputs.app_version }}
+
+    steps:
+      - name: Deploy to PRODUCTION
+        run: |
+          set -e
+
+          cd /home/tung/ecommerce-production
+
+          echo "================================"
+          echo "Deploying PRODUCTION version: ${APP_VERSION}"
+          echo "================================"
+
+          docker compose -f docker-compose.production.yaml config
+          docker compose -f docker-compose.production.yaml pull
+          docker compose -f docker-compose.production.yaml up -d
+          docker compose -f docker-compose.production.yaml ps
+
+      - name: Verify PRODUCTION deployment
+        run: |
+          set -e
+
+          echo "Checking PRODUCTION API Gateway health..."
+
+          for i in {1..10}; do
+            if curl -fsS http://localhost:5000/health; then
+              echo "PRODUCTION deployment successful!"
+              exit 0
+            fi
+
+            echo "Waiting for API Gateway..."
+            sleep 5
+          done
+
+          echo "PRODUCTION deployment failed: health check timeout"
           exit 1

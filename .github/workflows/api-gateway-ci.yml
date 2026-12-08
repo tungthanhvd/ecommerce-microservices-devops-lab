@@ -1,0 +1,41 @@
+﻿name: API Gateway CI
+
+on:
+  pull_request:
+    branches:
+      - develop
+    paths:
+      - "api-gateway/**"
+      - "pytest.ini"
+      - ".github/workflows/api-gateway-ci.yml"
+
+  push:
+    branches:
+      - develop
+    paths:
+      - "api-gateway/**"
+      - "pytest.ini"
+      - ".github/workflows/api-gateway-ci.yml"
+
+jobs:
+  test:
+    name: Test API Gateway
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r api-gateway/requirements-dev.txt
+
+      - name: Run unit tests
+        run: |
+          python -m pytest api-gateway/tests/ -v --override-ini="pythonpath=api-gateway"

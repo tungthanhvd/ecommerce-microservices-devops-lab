@@ -1,0 +1,41 @@
+﻿name: User Service CI
+
+on:
+  pull_request:
+    branches:
+      - develop
+    paths:
+      - "user-service/**"
+      - "pytest.ini"
+      - ".github/workflows/user-service-ci.yml"
+
+  push:
+    branches:
+      - develop
+    paths:
+      - "user-service/**"
+      - "pytest.ini"
+      - ".github/workflows/user-service-ci.yml"
+
+jobs:
+  test:
+    name: Test User Service
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r user-service/requirements-dev.txt
+
+      - name: Run unit tests
+        run: |
+          python -m pytest user-service/tests/ -v
